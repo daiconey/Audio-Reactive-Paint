@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Audio Reactive Paint</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: #000;
+            touch-action: none; /* スクロールなどのデフォルトタッチ操作を無効化 */
+        }
+        #canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+        }
+    </style>
+</head>
+<body class="text-white font-sans antialiased select-none">
+
+    <!-- キャンバス要素 -->
+    <canvas id="canvas"></canvas>
+
+    <!-- コントロールパネル -->
+    <div id="controls" class="absolute top-4 right-4 bg-black/60 backdrop-blur-md p-5 rounded-2xl border border-white/10 opacity-0 transition-opacity duration-500 pointer-events-none z-40 w-64 flex flex-col gap-4">
+        <div>
+            <div class="flex justify-between items-center mb-2">
+                <label for="sensitivity" class="text-sm font-medium text-gray-300">マイク感度</label>
+                <span id="sensitivity-val" class="text-xs text-purple-400">3.0</span>
+            </div>
+            <input type="range" id="sensitivity" min="0.5" max="10" step="0.1" value="3" class="w-full accent-purple-500">
+        </div>
+        
+        <div class="flex items-center justify-between">
+            <label for="fade-toggle" class="text-sm font-medium text-gray-300">軌跡を消す(残像)</label>
+            <label class="relative inline-flex items-center cursor-pointer">
+              <input type="checkbox" id="fade-toggle" class="sr-only peer">
+              <div class="w-11 h-6 bg-gray-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-purple-500"></div>
+            </label>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2 mt-2">
+            <button id="save-btn" class="w-full py-2 bg-purple-600/80 hover:bg-purple-500 active:bg-purple-600 text-white rounded-xl transition-all text-sm font-medium">
+                画像を保存
+            </button>
+            <button id="clear-btn" class="w-full py-2 bg-white/10 hover:bg-white/20 active:bg-white/30 text-white rounded-xl transition-all text-sm font-medium">
+                クリア
+            </button>
+        </div>
+    </div>
+
+    <!-- スタート画面 (オーバーレイ) -->
+    <div id="start-overlay" class="absolute inset-0 flex flex-col items-center justify-center bg-gray-950 z-50 transition-all duration-700">
+        <div class="max-w-xl px-6 text-center">
+            <div class="w-24 h-24 mx-auto mb-8 text-purple-500">
+                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M12 18.75a6 6 0 0 0 6-6v-1.5m-6 7.5a6 6 0 0 1-6-6v-1.5m6 7.5v3.75m-3.75 0h7.5M12 15.75a3 3 0 0 1-3-3V4.5a3 3 0 1 1 6 0v8.25a3 3 0 0 1-3 3Z" />
+                </svg>
+            </div>
+            <h1 class="text-4xl md:text-5xl font-extrabold mb-6 tracking-tight bg-gradient-to-r from-purple-400 to-pink-500 bg-clip-text text-transparent">Audio Reactive Paint</h1>
+            <p class="text-gray-400 mb-10 text-lg leading-relaxed">
+                マイクから入った音の<strong class="text-white font-semibold">「大きさ」</strong>を線の太さに、<br class="hidden md:block">
+                <strong class="text-white font-semibold">「高さ」</strong>を色に変換して絵を描きます。<br>
+                声を出したり音楽を鳴らしながら、画面をなぞってみてください。
+            </p>
+            <button id="start-btn" class="px-10 py-4 bg-purple-600 hover:bg-purple-500 text-white rounded-full font-bold text-lg transition-all shadow-[0_0_30px_rgba(147,51,234,0.4)] hover:shadow-[0_0_40px_rgba(147,51,234,0.6)] transform hover:scale-105 active:scale-95">
+                マイクを許可して開始
+            </button>
+            <p id="error-msg" class="text-red-400 mt-6 hidden text-sm bg-red-900/30 py-3 px-4 rounded-lg border border-red-500/30"></p>
+        </div>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const startOverlay = document.getElementById('start-overlay');
+        const startBtn = document.getElementById('start-btn');
+        const errorMsg = document.getElementById('error-msg');
+        const controls = document.getElementById('controls');
+        const sensitivityInput = document.getElementById('sensitivity');
+        const sensitivityVal = document.getElementById('sensitivity-val');
+        const fadeToggle = document.getElementById('fade-toggle');
+        const saveBtn = document.getElementById('save-btn');
+        const clearBtn = document.getElementById('clear-btn');
+
+        // Web Audio APIの変数
+        let audioCtx;
+        let analyser;
+        let dataArrayTime;
+        let dataArrayFreq;
+        let bufferLengthTime;
+        let bufferLengthFreq;
+        let stream;
+
+        // 状態変数
+        let isPainting = false;
+        let sensitivity = parseFloat(sensitivityInput.value);
+        let isFading = fadeToggle.checked;
+        let targetX = window.innerWidth / 2;
+        let targetY = window.innerHeight / 2;
+        let lastInteractionTime = 0;
+        let animationFrameId;
+
+        // キャンバスサイズの初期化
+        function resizeCanvas() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            ctx.fillStyle = '#000';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+
+        // ブラシ（パーティクル）のクラス定義
+        class Brush {
+            constructor(angleOffset) {
+                this.angleOffset = angleOffset;
+                this.x = targetX;
+                this.y = targetY;
+                this.lastX = this.x;
+                this.lastY = this.y;
+                this.velocity = 0;
+            }
+
+            update(targetX, targetY, volume, hue) {
+                // 音量に応じて半径と速度を変える
+                const radius = 5 + volume * 250; 
+                const angle = performance.now() * 0.0015 + this.angleOffset + volume * 2; // 音が大きいと回転も少し速く
+
+                // 目標座標（ターゲットの周囲を回転）
+                const destX = targetX + Math.cos(angle) * radius;
+                const destY = targetY + Math.sin(angle) * radius;
+
+                this.lastX = this.x;
+                this.lastY = this.y;
+
+                // 滑らかに追従（イージング）
+                this.x += (destX - this.x) * 0.15;
+                this.y += (destY - this.y) * 0.15;
+
+                // 描画 (音量が一定以上ある時のみ描画する)
+                if (volume > 0.02 && (Math.abs(this.x - this.lastX) > 0.1 || Math.abs(this.y - this.lastY) > 0.1)) {
+                    ctx.beginPath();
+                    ctx.moveTo(this.lastX, this.lastY);
+                    ctx.lineTo(this.x, this.y);
+                    
+                    // 色（Hue）、彩度、明度を設定。音が大きいほど鮮やかに。
+                    ctx.strokeStyle = `hsl(${hue}, ${70 + volume * 30}%, ${40 + volume * 20}%)`;
+                    // 太さを設定
+                    ctx.lineWidth = 1 + Math.pow(volume, 1.5) * 40; 
+                    ctx.lineCap = 'round';
+                    ctx.lineJoin = 'round';
+                    ctx.stroke();
+                }
+            }
+        }
+
+        // 5つのブラシポイントを作成
+        const numBrushes = 5;
+        const brushes = [];
+        for (let i = 0; i < numBrushes; i++) {
+            brushes.push(new Brush((Math.PI * 2 / numBrushes) * i));
+        }
+
+        // オーディオの初期化
+        async function initAudio() {
+            try {
+                // マイクへのアクセスを要求
+                stream = await navigator.mediaDevices.getUserMedia({ 
+                    audio: { echoCancellation: false, autoGainControl: false, noiseSuppression: false } 
+                });
+
+                // AudioContextの作成
+                audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                
+                // マイク入力をソースとして作成
+                const source = audioCtx.createMediaStreamSource(stream);
+                
+                // アナライザーを作成
+                analyser = audioCtx.createAnalyser();
+                analyser.fftSize = 1024;
+                analyser.smoothingTimeConstant = 0.8;
+                
+                // 接続 (スピーカーには出力しないので destination には繋がない)
+                source.connect(analyser);
+
+                // データ配列の準備
+                bufferLengthTime = analyser.fftSize;
+                dataArrayTime = new Uint8Array(bufferLengthTime);
+                
+                bufferLengthFreq = analyser.frequencyBinCount;
+                dataArrayFreq = new Uint8Array(bufferLengthFreq);
+
+                // UIの切り替え
+                startOverlay.style.opacity = '0';
+                setTimeout(() => {
+                    startOverlay.style.display = 'none';
+                    controls.classList.remove('opacity-0', 'pointer-events-none');
+                    controls.classList.add('opacity-100', 'pointer-events-auto');
+                }, 700);
+
+                isPainting = true;
+                lastInteractionTime = performance.now();
+                draw(); // 描画ループ開始
+
+            } catch (err) {
+                console.error('マイクのアクセスに失敗しました:', err);
+                errorMsg.textContent = 'マイクへのアクセスが拒否されたか、デバイスが見つかりません。ブラウザの設定をご確認ください。';
+                errorMsg.classList.remove('hidden');
+            }
+        }
+
+        // 描画ループ
+        function draw() {
+            if (!isPainting) return;
+            animationFrameId = requestAnimationFrame(draw);
+
+            // 音量（時間領域）と音高（周波数領域）のデータを取得
+            analyser.getByteTimeDomainData(dataArrayTime);
+            analyser.getByteFrequencyData(dataArrayFreq);
+
+            // 1. 音量 (RMS: 二乗平均平方根) を計算
+            let rmsSum = 0;
+            for (let i = 0; i < bufferLengthTime; i++) {
+                let val = (dataArrayTime[i] - 128) / 128.0;
+                rmsSum += val * val;
+            }
+            let rms = Math.sqrt(rmsSum / bufferLengthTime);
+            // 感度を掛けて 0.0 〜 1.0 にクリップ
+            let volume = Math.min(1.0, rms * sensitivity);
+
+            // 2. 音高 (Spectral Centroid: スペクトル重心) を計算して色(Hue)を決定
+            let sum = 0;
+            let weightedSum = 0;
+            // 人間の声の特徴が出やすい低〜中周波数帯（0〜40ビン程度）に絞る
+            let maxIdx = Math.min(40, bufferLengthFreq); 
+            for (let i = 0; i < maxIdx; i++) {
+                let val = dataArrayFreq[i];
+                sum += val;
+                weightedSum += val * i;
+            }
+            let centroid = sum === 0 ? 0 : weightedSum / sum;
+            
+            // 重心を色相(0-360)にマッピング
+            // オフセットをつけて、低い音が赤紫系、高い音が青緑系になるように調整
+            let hue = (centroid / (maxIdx * 0.5)) * 360; 
+            hue = (hue + 280) % 360;
+
+            // 3. ターゲット座標の更新
+            const now = performance.now();
+            // ユーザー操作から2秒経過したら、自動でリサージュ図形を描いて動く
+            if (now - lastInteractionTime > 2000) {
+                const t = now * 0.0004;
+                const centerX = canvas.width / 2;
+                const centerY = canvas.height / 2;
+                targetX = centerX + Math.sin(t * 1.1) * (canvas.width * 0.35);
+                targetY = centerY + Math.cos(t * 1.3) * (canvas.height * 0.35);
+            }
+
+            // 4. キャンバスのフェードアウト効果（残像を作る）
+            // rgbaのアルファ値(0.05)を下げるほど残像が長く残る
+            if (isFading) {
+                ctx.fillStyle = 'rgba(0, 0, 0, 0.05)';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+            }
+
+            // 5. 線の重なりを明るくする合成モード
+            ctx.globalCompositeOperation = 'lighter';
+
+            // 6. 各ブラシポイントの更新と描画
+            brushes.forEach(brush => brush.update(targetX, targetY, volume, hue));
+
+            // 合成モードを元に戻す
+            ctx.globalCompositeOperation = 'source-over';
+        }
+
+        // イベントリスナー: ターゲット座標の更新
+        function handleInteraction(x, y) {
+            targetX = x;
+            targetY = y;
+            lastInteractionTime = performance.now();
+        }
+
+        window.addEventListener('mousemove', (e) => {
+            if (isPainting) handleInteraction(e.clientX, e.clientY);
+        });
+
+        window.addEventListener('touchmove', (e) => {
+            if (isPainting) {
+                e.preventDefault(); // スクロール防止
+                handleInteraction(e.touches[0].clientX, e.touches[0].clientY);
+            }
+        }, { passive: false });
+
+        window.addEventListener('touchstart', (e) => {
+            if (isPainting) handleInteraction(e.touches[0].clientX, e.touches[0].clientY);
+        }, { passive: false });
+
+        // UIイベント
+        startBtn.addEventListener('click', () => {
+            if (audioCtx && audioCtx.state === 'suspended') {
+                audioCtx.resume();
+            }
+            initAudio();
+        });
+
+        sensitivityInput.addEventListener('input', (e) => {
+            sensitivity = parseFloat(e.target.value);
+            sensitivityVal.textContent = sensitivity.toFixed(1);
+        });
+
+        fadeToggle.addEventListener('change', (e) => {
+            isFading = e.target.checked;
+        });
+
+        saveBtn.addEventListener('click', () => {
+            // キャンバスを画像としてダウンロード
+            const link = document.createElement('a');
+            link.download = `audio-paint-${new Date().getTime()}.png`;
+            link.href = canvas.toDataURL('image/png');
+            link.click();
+        });
+
+        clearBtn.addEventListener('click', () => {
+            ctx.fillStyle = '#000';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+        });
+
+    </script>
+</body>
+</html>
